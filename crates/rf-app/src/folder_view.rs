@@ -2284,6 +2284,9 @@ pub struct FolderView {
     _slow_task: Option<Task<()>>,
     /// Where a left-button press started on a row (for drag-out detection).
     drag_origin: Option<RowPress>,
+    /// The last press on a row became a drag of the selection, not a click or a selection box (Linux: `internal_drag_paths`).
+    #[cfg(target_os = "linux")]
+    dragging_items: bool,
     /// Windows' own menu (Shift and a right click) is open over this list: the items' details cards are held back, as they are
     /// under our own menu (issue 310: the card of the item under the pointer stood behind that menu).
     pub(crate) native_menu: bool,
@@ -2690,6 +2693,8 @@ impl FolderView {
             net_place: Default::default(),
             _rename_sub: None,
             drag_origin: None,
+            #[cfg(target_os = "linux")]
+            dragging_items: false,
             native_menu: false,
             prepared_menu: None,
             prefetch_serial: 0,
@@ -7966,6 +7971,10 @@ impl FolderView {
             }
         }
         let band = row_press_band(self.view_mode, on_name || on_icon || on_text, was_selected, cx.global::<crate::settings::Settings>().row_selection_box, plain);
+        #[cfg(target_os = "linux")]
+        {
+            self.dragging_items = false;
+        }
         self.drag_origin = Some(RowPress { origin: ev.position, item: ei, open_on_release: plain && single && !second, on_release, band });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
@@ -8450,6 +8459,10 @@ impl FolderView {
             self.drag_origin = None;
             self.slow_click = None;
             self.hover_pick = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.dragging_items = true;
+            }
             self.start_drag_out(grabbed, window, cx);
         }
     }
@@ -16936,12 +16949,25 @@ pub(crate) struct DragOut(WeakEntity<FolderView>);
 #[cfg(target_os = "linux")]
 impl DragOut {
     pub(crate) fn paths(&self, cx: &App) -> Option<Vec<PathBuf>> {
-        let view = self.0.upgrade()?;
-        let v = view.read(cx);
-        if v.drag_origin.is_some() || v.marquee.is_some() {
+        self.0.upgrade()?.read(cx).internal_drag_paths()
+    }
+
+    /// [`DragOut::paths`] inside a listener of `this`: the dragged items may be its own, and GPUI panics when a view is read again
+    /// while it is being updated, so the first move of a drag inside a pane ended the program (#5326).
+    fn paths_in(&self, this: &FolderView, cx: &Context<FolderView>) -> Option<Vec<PathBuf>> {
+        if self.0.entity_id() == cx.entity_id() { this.internal_drag_paths() } else { self.paths(cx) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FolderView {
+    /// What a drag that started in this view carries; `None` while the press is still a click or draws a selection box. Asked of the
+    /// press itself: a box is already gone when its release reaches the drop, so a box let go over the other pane moved its files there.
+    fn internal_drag_paths(&self) -> Option<Vec<PathBuf>> {
+        if !self.dragging_items {
             return None;
         }
-        let items: Vec<PathBuf> = v.acted_on().into_iter().filter_map(|i| v.path_of(i)).collect();
+        let items: Vec<PathBuf> = self.acted_on().into_iter().filter_map(|i| self.path_of(i)).collect();
         (!items.is_empty()).then_some(items)
     }
 }
@@ -17099,7 +17125,7 @@ fn internal_item_drop(el: Stateful<Div>, _target: PathBuf, _is_dir: bool, _progr
 fn internal_pane_drop(el: Stateful<Div>, cx: &Context<FolderView>) -> Stateful<Div> {
     el.on_drag_move::<DragOut>(cx.listener(|this, ev: &DragMoveEvent<DragOut>, window, cx| {
         if ev.bounds.contains(&ev.event.position)
-            && let Some(paths) = ev.drag(cx).paths(cx)
+            && let Some(paths) = ev.drag(cx).paths_in(this, cx)
             && let Some(dir) = this.current_dir()
         {
             show_drop_effect_with_keys(&paths, &dir, window.modifiers());
@@ -17109,7 +17135,7 @@ fn internal_pane_drop(el: Stateful<Div>, cx: &Context<FolderView>) -> Stateful<D
         this.drag_edge = None;
         this.ring.end();
         if let Some(dir) = this.current_dir()
-            && let Some(paths) = d.paths(cx)
+            && let Some(paths) = d.paths_in(this, cx)
         {
             crate::workspace::drop_paths(paths, dir, window, cx);
         }
